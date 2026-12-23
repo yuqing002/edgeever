@@ -14,6 +14,15 @@
   "platformZhihu": {
     "message": "Zhihu"
   },
+  "saveBookmark": {
+    "message": "Save bookmark"
+  },
+  "defaultCaptureMode": {
+    "message": "Default action"
+  },
+  "savingBookmark": {
+    "message": "Saving bookmark…"
+  },
   "saveCurrentPage": {
     "message": "Clip current page"
   },
@@ -28,6 +37,9 @@
   },
   "savedToEdgeEver": {
     "message": "Saved to EdgeEver."
+  },
+  "savedImagesInBackground": {
+    "message": "Saved to EdgeEver. Images are being archived in the background…"
   },
   "saveFailed": {
     "message": "Failed to save."

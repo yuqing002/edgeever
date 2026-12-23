@@ -1,4 +1,7 @@
 import {
+  EMBEDDED_CANVAS_NODE_TYPE,
+  EMBEDDED_CANVAS_PREVIEW_FILENAME,
+  EMBEDDED_CANVAS_SCENE_FILENAME,
   SUPPORTED_IMAGE_MIME_TYPES,
   WHITEBOARD_PREVIEW_FILENAME,
   WHITEBOARD_SCENE_FILENAME,
@@ -15,6 +18,7 @@ import type { AppContext, AuditActor, Bindings } from "./api-context";
 import { AppError } from "./app-error";
 import { createId, isoNow } from "./entity-utils";
 import { sha256Bytes } from "./hash-utils";
+import { assertInstanceUploadAllowed } from "./instance-policy";
 import { resolveObjectStorage } from "./object-storage";
 import { getWorkspaceId } from "./request-auth";
 import {
@@ -240,6 +244,9 @@ export const listResourcesForMemo = async (
 const INTERNAL_WHITEBOARD_RESOURCE_FILTER = `AND NOT (
   instr(COALESCE(mc.content_markdown, ''), '<!-- edgeever-whiteboard-v1:') > 0
   AND COALESCE(r.filename, '') IN (?, ?)
+) AND NOT (
+  instr(COALESCE(mc.content_json, ''), '"${EMBEDDED_CANVAS_NODE_TYPE}"') > 0
+  AND COALESCE(r.filename, '') IN (?, ?)
 )`;
 
 export const listWorkspaceResources = async (
@@ -254,7 +261,12 @@ export const listWorkspaceResources = async (
   const accessBinds = notebookAccess?.restricted
     ? notebookAccessBinds(notebookAccess, "read")
     : [];
-  const internalResourceBinds = [WHITEBOARD_SCENE_FILENAME, WHITEBOARD_PREVIEW_FILENAME];
+  const internalResourceBinds = [
+    WHITEBOARD_SCENE_FILENAME,
+    WHITEBOARD_PREVIEW_FILENAME,
+    EMBEDDED_CANVAS_SCENE_FILENAME,
+    EMBEDDED_CANVAS_PREVIEW_FILENAME,
+  ];
   const [rows, stats] = await Promise.all([
     database.prepare(
       `SELECT r.id, r.memo_id, r.original_memo_id, r.bucket_name, r.object_key, r.storage_config_id, r.kind,
@@ -393,6 +405,7 @@ export const createImageResource = async (
   input: ResourceCreateInput & { source: "upload" | "mcp" },
 ): Promise<Resource> => {
   validateImageUpload(input.mimeType, input.bytes.byteLength);
+  await assertInstanceUploadAllowed(context.env, input.bytes.byteLength, MAX_IMAGE_UPLOAD_BYTES);
   const processed = prepareImageForStorage(input);
   const extension = inferImageExtension(processed.filename, processed.mimeType);
   return storeResource(context, {
@@ -414,6 +427,7 @@ export const createAttachmentResource = async (
   input: ResourceCreateInput,
 ): Promise<Resource> => {
   validateAttachmentUpload(input.bytes.byteLength);
+  await assertInstanceUploadAllowed(context.env, input.bytes.byteLength, MAX_ATTACHMENT_UPLOAD_BYTES);
   return storeResource(context, {
     ...input,
     kind: "attachment",
@@ -445,6 +459,12 @@ export const replaceResourceContent = async (
 
   if (current.kind === "image") validateImageUpload(input.mimeType, input.bytes.byteLength);
   else validateAttachmentUpload(input.bytes.byteLength);
+  await assertInstanceUploadAllowed(
+    context.env,
+    input.bytes.byteLength,
+    current.kind === "image" ? MAX_IMAGE_UPLOAD_BYTES : MAX_ATTACHMENT_UPLOAD_BYTES,
+    Math.max(0, input.bytes.byteLength - current.byte_size),
+  );
 
   const filename = (input.preserveFilename ? current.filename : normalizeFilename(input.filename)) || current.filename || input.resourceId;
   const mimeType = input.mimeType || "application/octet-stream";

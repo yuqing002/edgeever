@@ -22,7 +22,12 @@ import {
   renameMobileResourceInDoc,
   resolveExportFilename,
   resolveResourceMimeType,
+  saveMobileResourceAs,
 } from "./mobile-attachments.ts";
+import {
+  isVideoMobileResourceTarget,
+  resolveMobileVideoPlaybackSource,
+} from "./mobile-video.ts";
 
 const href = "/api/v1/resources/res_123/blob";
 const attachmentTarget = { filename: "report.pdf", href, kind: "attachment", resourceId: "res_123" };
@@ -524,5 +529,323 @@ describe("mobile attachments", () => {
         },
       },
     ]);
+  });
+
+  test("identifies video targets and resolves cached vs authenticated streaming playback sources", async () => {
+    expect(isVideoMobileResourceTarget({
+      kind: "attachment",
+      filename: "clip.mp4",
+      href: "/api/v1/resources/res_v1/blob",
+      resourceId: "res_v1",
+    })).toBe(true);
+    expect(isVideoMobileResourceTarget({
+      kind: "attachment",
+      filename: "video-no-ext",
+      mimeType: "video/mp4",
+      href: "/api/v1/resources/res_v2/blob",
+      resourceId: "res_v2",
+    })).toBe(true);
+    expect(isVideoMobileResourceTarget({
+      kind: "image",
+      filename: "poster.mp4",
+      href: "/api/v1/resources/res_img/blob",
+      resourceId: "res_img",
+    })).toBe(false);
+    expect(isVideoMobileResourceTarget({
+      kind: "attachment",
+      filename: "report.pdf",
+      href: "/api/v1/resources/res_pdf/blob",
+      resourceId: "res_pdf",
+    })).toBe(false);
+
+    const parsed = parseMobileResourceTargetJson(JSON.stringify({
+      kind: "attachment",
+      filename: "stream-clip",
+      mimeType: "video/mp4",
+      href: "/api/v1/resources/res_v2/blob",
+      resourceId: "res_v2",
+    }));
+    expect(parsed?.mimeType).toBe("video/mp4");
+
+    const files = new Map();
+    let index = [];
+    const storage = {
+      ensureDirectory: async () => undefined,
+      listFiles: async () => [],
+      fileExists: async (name) => files.has(name),
+      getFileSize: async (name) => files.get(name)?.size ?? null,
+      readIndex: async () => [...index],
+      writeIndex: async (next) => { index = [...next]; },
+      deleteFile: async (name) => { files.delete(name); },
+      renameFile: async (fromName, toName) => {
+        const existing = files.get(fromName);
+        if (!existing) throw new Error("missing");
+        files.set(toName, existing);
+        files.delete(fromName);
+      },
+      getFileUri: (name) => `file:///cache/edgeever-attachments/${name}`,
+      downloadToFile: async () => {
+        throw new Error("video playback must not force full download");
+      },
+    };
+
+    const videoTarget = {
+      kind: "attachment",
+      filename: "clip.mp4",
+      href: "/api/v1/resources/res_vid/blob",
+      resourceId: "res_vid",
+    };
+
+    // Uncached: stream directly from protected blob endpoint with Bearer auth (Range 206 supported).
+    const streamSource = await resolveMobileVideoPlaybackSource(
+      { getResourceBlob: async () => new Blob(), getResourceMetadata: async () => ({ byteSize: 5_300_000, updatedAt: "t1" }) },
+      videoTarget,
+      { baseUrl: "https://notes.example.com/", token: "tok_stream" },
+      { storage },
+    );
+    expect(streamSource).toEqual({
+      uri: "https://notes.example.com/api/v1/resources/res_vid/blob",
+      headers: { Authorization: "Bearer tok_stream" },
+      fromCache: false,
+    });
+
+    // Cached and matching metadata: play directly from local file URI (supports offline).
+    files.set("res_vid-clip.mp4", { size: 5_300_000 });
+    index = [{
+      resourceId: "res_vid",
+      fileName: "res_vid-clip.mp4",
+      byteSize: 5_300_000,
+      updatedAt: "t1",
+      etag: "etag-1",
+      lastAccessedAt: 100,
+    }];
+    const cachedSource = await resolveMobileVideoPlaybackSource(
+      { getResourceBlob: async () => new Blob(), getResourceMetadata: async () => ({ byteSize: 5_300_000, updatedAt: "t1" }) },
+      videoTarget,
+      { baseUrl: "https://notes.example.com", token: "tok_stream" },
+      { storage, now: () => 200 },
+    );
+    expect(cachedSource).toEqual({
+      uri: "file:///cache/edgeever-attachments/res_vid-clip.mp4",
+      fromCache: true,
+    });
+    expect(index[0]?.lastAccessedAt).toBe(200);
+
+    // Offline / metadata failure: valid local cache is still used without blocking.
+    const offlineCachedSource = await resolveMobileVideoPlaybackSource(
+      {
+        getResourceBlob: async () => new Blob(),
+        getResourceMetadata: async () => { throw new Error("offline"); },
+      },
+      videoTarget,
+      { baseUrl: "", token: null },
+      { storage, now: () => 300 },
+    );
+    expect(offlineCachedSource).toEqual({
+      uri: "file:///cache/edgeever-attachments/res_vid-clip.mp4",
+      fromCache: true,
+    });
+
+    // Stale cache (size changed): evicts stale file and falls back to authenticated stream.
+    const invalidatedSource = await resolveMobileVideoPlaybackSource(
+      { getResourceBlob: async () => new Blob(), getResourceMetadata: async () => ({ byteSize: 6_000_000, updatedAt: "t2" }) },
+      videoTarget,
+      { baseUrl: "https://notes.example.com", token: "tok_stream" },
+      { storage },
+    );
+    expect(invalidatedSource).toEqual({
+      uri: "https://notes.example.com/api/v1/resources/res_vid/blob",
+      headers: { Authorization: "Bearer tok_stream" },
+      fromCache: false,
+    });
+    expect(files.has("res_vid-clip.mp4")).toBe(false);
+  });
+
+  test("saves directly to Android Download/EdgeEver via MediaStore and falls back cleanly", async () => {
+    const files = new Map([["res_img-photo.png", { size: 2048 }]]);
+    let index = [{
+      resourceId: "res_img",
+      fileName: "res_img-photo.png",
+      byteSize: 2048,
+      updatedAt: "t1",
+      etag: "e1",
+      lastAccessedAt: 100,
+    }];
+    const storage = {
+      ensureDirectory: async () => undefined,
+      listFiles: async () => [...files.entries()].map(([name, info]) => ({ name, size: info.size })),
+      fileExists: async (name) => files.has(name),
+      getFileSize: async (name) => files.get(name)?.size ?? null,
+      readIndex: async () => [...index],
+      writeIndex: async (next) => { index = [...next]; },
+      deleteFile: async (name) => { files.delete(name); },
+      renameFile: async (fromName, toName) => {
+        const existing = files.get(fromName);
+        if (!existing) throw new Error("missing");
+        files.set(toName, existing);
+        files.delete(fromName);
+      },
+      getFileUri: (name) => `file:///cache/edgeever-attachments/${name}`,
+      downloadToFile: async () => {
+        throw new Error("cached image should not re-download");
+      },
+    };
+    const client = {
+      getResourceBlob: async () => new Blob(),
+      getResourceMetadata: async () => ({ byteSize: 2048, updatedAt: "t1" }),
+    };
+    const imageTarget = {
+      kind: "image",
+      filename: "photo.png",
+      href: "/api/v1/resources/res_img/blob",
+      resourceId: "res_img",
+    };
+    const options = { baseUrl: "https://notes.example.com", token: "tok_img" };
+
+    // 1. Android 10+ native MediaStore save succeeds directly without invoking SAF or share.
+    const events = [];
+    const directResult = await saveMobileResourceAs(
+      client,
+      imageTarget,
+      options,
+      { beforeSystemUi: async () => { events.push("beforeSystemUi"); } },
+      {
+        platformOs: "android",
+        storage,
+        now: () => 200,
+        saveToAndroidDownloads: async (sourceUri, filename, mimeType) => {
+          events.push({ kind: "downloads", sourceUri, filename, mimeType });
+          return {
+            uri: "content://media/external/downloads/42",
+            filename: "photo (1).png",
+            displayPath: "Download/EdgeEver/photo (1).png",
+          };
+        },
+        saveWithSaf: async () => {
+          throw new Error("SAF should not run when MediaStore succeeds");
+        },
+        shareFile: async () => {
+          throw new Error("Share should not run when MediaStore succeeds");
+        },
+      },
+    );
+    expect(directResult).toEqual({
+      kind: "downloads",
+      uri: "content://media/external/downloads/42",
+      filename: "photo (1).png",
+      displayPath: "Download/EdgeEver/photo (1).png",
+    });
+    expect(events).toEqual([
+      {
+        kind: "downloads",
+        sourceUri: "file:///cache/edgeever-attachments/res_img-photo.png",
+        filename: "photo.png",
+        mimeType: "image/png",
+      },
+      "beforeSystemUi",
+    ]);
+
+    // 2. Older APK (OTA without native module) or Android < 10 returns null -> falls back to SAF.
+    const safCalls = [];
+    const safFallbackResult = await saveMobileResourceAs(
+      client,
+      imageTarget,
+      options,
+      undefined,
+      {
+        platformOs: "android",
+        storage,
+        now: () => 300,
+        saveToAndroidDownloads: async () => null,
+        saveWithSaf: async (fileUri, exportName, mimeType) => {
+          safCalls.push({ fileUri, exportName, mimeType });
+          return { uri: "content://saf/photo.png", filename: exportName };
+        },
+      },
+    );
+    expect(safFallbackResult).toEqual({
+      kind: "saf",
+      uri: "content://saf/photo.png",
+      filename: "photo.png",
+    });
+    expect(safCalls).toEqual([{
+      fileUri: "file:///cache/edgeever-attachments/res_img-photo.png",
+      exportName: "photo.png",
+      mimeType: "image/png",
+    }]);
+
+    // 3. Cancelled SAF still propagates MobileResourceCancelledError without opening share sheet.
+    await expect(
+      saveMobileResourceAs(
+        client,
+        imageTarget,
+        options,
+        undefined,
+        {
+          platformOs: "android",
+          storage,
+          now: () => 400,
+          saveToAndroidDownloads: async () => null,
+          saveWithSaf: async () => { throw new MobileResourceCancelledError("已取消下载"); },
+          shareFile: async () => { throw new Error("Share should not open on cancel"); },
+        },
+      ),
+    ).rejects.toBeInstanceOf(MobileResourceCancelledError);
+
+    // 4. MediaStore failure + SAF failure falls back to share sheet so download still works.
+    const shareCalls = [];
+    const originalWarn = console.warn;
+    console.warn = () => undefined;
+    try {
+      const shareFallbackResult = await saveMobileResourceAs(
+        client,
+        imageTarget,
+        options,
+        undefined,
+        {
+          platformOs: "android",
+          storage,
+          now: () => 500,
+          saveToAndroidDownloads: async () => { throw new Error("MediaStore unavailable"); },
+          saveWithSaf: async () => { throw new Error("SAF unavailable"); },
+          shareFile: async (fileUri, shareOptions) => {
+            shareCalls.push({ fileUri, shareOptions });
+            return fileUri;
+          },
+        },
+      );
+      expect(shareFallbackResult).toEqual({
+        kind: "share",
+        uri: "file:///cache/edgeever-attachments/res_img-photo.png",
+        filename: "photo.png",
+      });
+      expect(shareCalls).toEqual([{
+        fileUri: "file:///cache/edgeever-attachments/res_img-photo.png",
+        shareOptions: { dialogTitle: "下载 photo.png", mimeType: "image/png" },
+      }]);
+    } finally {
+      console.warn = originalWarn;
+    }
+
+    // 5. Non-Android platform still uses share sheet directly.
+    const iosShareCalls = [];
+    const iosResult = await saveMobileResourceAs(
+      client,
+      imageTarget,
+      options,
+      undefined,
+      {
+        platformOs: "ios",
+        storage,
+        now: () => 600,
+        saveToAndroidDownloads: async () => { throw new Error("Must not run on iOS"); },
+        shareFile: async (fileUri, shareOptions) => {
+          iosShareCalls.push({ fileUri, shareOptions });
+          return fileUri;
+        },
+      },
+    );
+    expect(iosResult.kind).toBe("share");
+    expect(iosShareCalls).toHaveLength(1);
   });
 });

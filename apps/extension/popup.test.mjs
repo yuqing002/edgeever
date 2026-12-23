@@ -40,7 +40,7 @@ test("popup requests instance permission synchronously within the click before c
     } },
   }, async () => {
     insideClick = true;
-    const saving = captureCurrentPage(settings);
+    const saving = captureCurrentPage(settings, "clip");
     insideClick = false;
     expect(captures).toBe(0);
     resolvePermission(true);
@@ -52,7 +52,7 @@ test("popup requests instance permission synchronously within the click before c
 test("denied permission prevents popup capture", async () => {
   let captures = 0;
   await withChrome({ permissions: { request: async () => false }, runtime: { sendMessage: async () => { captures++; } } }, async () => {
-    await expect(captureCurrentPage(settings)).rejects.toThrow("instancePermissionRequired");
+    await expect(captureCurrentPage(settings, "clip")).rejects.toThrow("instancePermissionRequired");
     expect(captures).toBe(0);
   });
 });
@@ -84,19 +84,19 @@ test("instance permission omits nonstandard ports while connection keeps the con
 
 test("missing configuration never requests permissions or capture", async () => {
   await withChrome({}, async () => {
-    await expect(captureCurrentPage({ ...settings, token: "" })).rejects.toThrow("completePluginConfiguration");
+    await expect(captureCurrentPage({ ...settings, token: "" }, "clip")).rejects.toThrow("completePluginConfiguration");
   });
 });
 
 test("popup retains background failures and localized success fallback", async () => {
   await withChrome({ permissions: { request: async () => true }, runtime: { sendMessage: async () => ({ ok: false, message: "Unreadable page" }) } }, async () => {
-    await expect(captureCurrentPage(settings)).rejects.toThrow("Unreadable page");
+    await expect(captureCurrentPage(settings, "clip")).rejects.toThrow("Unreadable page");
     chrome.runtime.sendMessage = async () => ({ ok: true });
-    expect((await captureCurrentPage(settings)).message).toBe("savedToEdgeEver");
+    expect((await captureCurrentPage(settings, "clip")).message).toBe("savedToEdgeEver");
   });
 });
 
-const withPopup = async (mode, run) => {
+const withPopup = async (mode, run, options = {}) => {
   const { parseHTML } = await import("linkedom");
   const { window } = parseHTML('<html><body><div id="root"></div></body></html>');
   const globals = { window, document: window.document, Node: window.Node, Element: window.Element, HTMLElement: window.HTMLElement, MutationObserver: window.MutationObserver, IS_REACT_ACT_ENVIRONMENT: true };
@@ -106,14 +106,25 @@ const withPopup = async (mode, run) => {
   const { createRoot } = await import("react-dom/client");
   const { Popup } = await import("./src/ui/popup.tsx");
   let root;
+  let messageListener;
   try {
     await withChrome({
       storage: { local: { get: async () => settings } },
       permissions: { request: async () => true },
-      runtime: { sendMessage: async message => message.type === "getCurrentPageCaptureMode" ? mode : { ok: true, message: "Saved selected content" } },
+      runtime: {
+        sendMessage: async message => message.type === "getCurrentPageCaptureMode" ? mode : options.saveResponse || { ok: true, message: "Saved selected content" },
+        onMessage: {
+          addListener: listener => { messageListener = listener; },
+          removeListener: listener => { if (messageListener === listener) messageListener = null; },
+        },
+      },
     }, async () => {
       await act(async () => { root = createRoot(window.document.getElementById("root")); root.render(createElement(Popup)); });
-      await run({ document: window.document, click: async () => { await act(async () => window.document.getElementById("save").dispatchEvent(new window.Event("click", { bubbles: true }))); } });
+      await run({
+        document: window.document,
+        click: async () => { await act(async () => window.document.getElementById("save").dispatchEvent(new window.Event("click", { bubbles: true }))); },
+        update: async message => { await act(async () => { messageListener?.(message); }); },
+      });
     });
   } finally {
     if (root) await act(async () => root.unmount());
@@ -135,6 +146,16 @@ for (const [access, label, hint] of [["login-required", "pageCaptureLoginRequire
     });
   });
 }
+
+test("React popup updates the status when background image archival finishes", async () => {
+  const clip = { memoId: "memo_1", notebookId: "inbox", tags: ["web-clip"], instanceUrl: "https://other.test" };
+  await withPopup({ kind: "page" }, async ({ document, click, update }) => {
+    await click();
+    expect(document.getElementById("status").textContent).toBe("savedImagesInBackground");
+    await update({ type: "clipImagesUpdated", memoId: "memo_1", message: "platformSavedWithImages", embedded: 2, total: 2 });
+    expect(document.getElementById("status").textContent).toBe("platformSavedWithImages");
+  }, { saveResponse: { ok: true, message: "savedImagesInBackground", clip } });
+});
 
 test("React popup does not label an unknown page adapted from a platform name alone", async () => {
   await withPopup({ kind: "unknown", platform: "BOSS", access: "login-required" }, async ({ document }) => {
@@ -160,4 +181,25 @@ test("organizing a clip patches only the changed metadata on that memo", async (
     expect(calls).toEqual([{ notebookId: "research" }, { tags: ["web-clip", "new"] }, { tags: [] }]
       .map(body => ["https://example.com/api/v1/memos/memo%2F7", "PATCH", body]));
   } finally { globalThis.fetch = original; }
+});
+
+test("old settings keep page clipping and saved bookmarks stay primary", async () => {
+  const { DEFAULT_SETTINGS, readSettings } = await import("./src/extension");
+  expect(DEFAULT_SETTINGS.defaultCaptureMode).toBe("clip");
+  expect(readSettings(settings)).toEqual({ ...settings, defaultCaptureMode: "clip" });
+  expect(readSettings({ ...settings, defaultCaptureMode: "unknown" }).defaultCaptureMode).toBe("clip");
+  const saved = { ...settings, defaultCaptureMode: "bookmark" };
+  expect(readSettings(saved)).toEqual(saved);
+});
+
+test("bookmarks store only tab metadata and keep URL punctuation in a Markdown autolink", async () => {
+  const { bookmarkMemo } = await import("./src/bookmark");
+  const url = "https://example.org/a_(b)?q=1&n=2#section";
+  expect(bookmarkMemo({ title: "  A\nB ", url })).toEqual({
+    title: "A B", contentMarkdown: `<${url}>`, tags: ["web-clip", "bookmark"],
+  });
+  expect(bookmarkMemo({ url: "http://example.org/" }).title).toBe("http://example.org/");
+  for (const url of [undefined, "chrome://settings", "edge://newtab", "file:///tmp/a", "https://"]) {
+    expect(bookmarkMemo({ url })).toBeNull();
+  }
 });

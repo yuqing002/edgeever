@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type Dispatch, type MutableRefObject, type SetStateAction } from "react";
+import { useCallback, useEffect, useRef, useState, type Dispatch, type MutableRefObject, type SetStateAction } from "react";
 import type { QueryClient } from "@tanstack/react-query";
 import { getTablePageField, parseTableDocumentMetadata, type MemoDetail, type MemoTemplate, type Notebook, type Resource } from "@edgeever/shared";
 import { isBrowserOffline } from "@/lib/network-status";
@@ -8,6 +8,7 @@ import { MEMO_ID_REMAPPED_EVENT, NOTEBOOK_ID_REMAPPED_EVENT, notifyMemoIdRemappe
 import { observeLocalMemoIdMappings, putLocalMemo, replaceLocalMemoId, syncLocalMirror } from "@/lib/local-mirror";
 import { remapMemoIdsInLists } from "@/lib/memo-list-cache";
 import { remapMemoReadingStyle } from "@/lib/memo-reading-style";
+import { remapDesktopMarkdownAssociationMemoId } from "@/lib/desktop-markdown-associations";
 import { preserveRemappedMemoDetailQueries, resolveSyncedMemoId } from "@/lib/workspace-refresh";
 
 type UseWorkspaceQueuedSyncOptions = {
@@ -35,12 +36,14 @@ export const useWorkspaceQueuedSync = ({
 }: UseWorkspaceQueuedSyncOptions) => {
   const [syncSummary, setSyncSummary] = useState<SyncQueueSummary>(emptySyncQueueSummary);
   const [isSyncingQueuedChanges, setIsSyncingQueuedChanges] = useState(false);
+  const dispatchingMemoIdRemapRef = useRef(false);
 
-  const applyMemoIdMappings = useCallback((memoIdMappings: ReadonlyMap<string, string>) => {
+  const applyWorkspaceMemoIdMappings = useCallback((memoIdMappings: ReadonlyMap<string, string>) => {
     if (memoIdMappings.size === 0) return;
 
     for (const [temporaryId, remoteId] of memoIdMappings) {
       remapMemoReadingStyle(localDataScope, temporaryId, remoteId);
+      remapDesktopMarkdownAssociationMemoId(localDataScope, temporaryId, remoteId);
     }
 
     // Seed the durable-id query before changing the selection. The desktop
@@ -51,7 +54,6 @@ export const useWorkspaceQueuedSync = ({
     // later adds the durable id without replacing that row, the list shows two
     // empty notes for one create.
     remapMemoIdsInLists(queryClient, memoIdMappings);
-    notifyMemoIdRemapped(memoIdMappings);
     const selectedMemoId = selectedMemoIdRef.current;
     const pendingMemoId = pendingCreatedMemoIdRef.current;
     const remappedSelectedMemoId = resolveSyncedMemoId(memoIdMappings, selectedMemoId);
@@ -70,16 +72,29 @@ export const useWorkspaceQueuedSync = ({
     }
   }, [localDataScope, pendingCreatedMemoIdRef, queryClient, selectedMemoIdRef, setCreatedMemoEditId, setSelectedMemoId]);
 
+  const applyMemoIdMappings = useCallback((memoIdMappings: ReadonlyMap<string, string>) => {
+    if (memoIdMappings.size === 0) return;
+
+    applyWorkspaceMemoIdMappings(memoIdMappings);
+    dispatchingMemoIdRemapRef.current = true;
+    try {
+      notifyMemoIdRemapped(memoIdMappings);
+    } finally {
+      dispatchingMemoIdRemapRef.current = false;
+    }
+  }, [applyWorkspaceMemoIdMappings]);
+
   useEffect(() => observeLocalMemoIdMappings(localDataScope, applyMemoIdMappings), [applyMemoIdMappings, localDataScope]);
 
   useEffect(() => {
     const handleMemoIdRemapped = (event: Event) => {
+      if (dispatchingMemoIdRemapRef.current) return;
       const mappings = (event as CustomEvent<ReadonlyMap<string, string>>).detail;
-      if (mappings instanceof Map) remapMemoIdsInLists(queryClient, mappings);
+      if (mappings instanceof Map) applyWorkspaceMemoIdMappings(mappings);
     };
     window.addEventListener(MEMO_ID_REMAPPED_EVENT, handleMemoIdRemapped);
     return () => window.removeEventListener(MEMO_ID_REMAPPED_EVENT, handleMemoIdRemapped);
-  }, [queryClient]);
+  }, [applyWorkspaceMemoIdMappings]);
 
   useEffect(() => {
     const handleNotebookIdRemapped = (event: Event) => {
@@ -119,6 +134,7 @@ export const useWorkspaceQueuedSync = ({
       if (window.edgeeverDesktop?.isAvailable) {
         const { getDesktopSyncSummary, syncDesktopData } = await import("@/lib/desktop-sync");
         const result = await syncDesktopData();
+        if (result.paused) return;
         applyMemoIdMappings(result.memoIdMappings);
         window.dispatchEvent(new CustomEvent("edgeever:sync-completed", { detail: result }));
         setSyncSummary(await getDesktopSyncSummary());

@@ -50,6 +50,7 @@ export * from "./diagram-canvas";
 export * from "./infographic";
 export * from "./infographic-syntax";
 export * from "./table";
+export * from "./table-formula-text";
 export {
   extractClipboardTable,
   parseHtmlTable,
@@ -80,6 +81,7 @@ export * from "./front-matter";
 
 export * from "./poster";
 export * from "./whiteboard";
+export * from "./embedded-canvas";
 
 export * from "./poster-fonts";
 export * from "./poster-platforms";

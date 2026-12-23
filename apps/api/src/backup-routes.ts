@@ -1,3 +1,4 @@
+import { TablePropertyHistoryStore } from "./table-property-history";
 import { hydrateSharedMemoRows } from "./table-memo-storage";
 import { readBackupTableChanges, readBackupTablePage } from "./backup-table-export";
 import { ChunkedTableRestore, tableRestoreActionSchema } from "./backup-table-restore";
@@ -41,6 +42,7 @@ import type { DatabaseAdapter } from "./storage-contract";
 import type { initiateResourceRestoreUpload as initiateResourceRestoreUploadService } from "./resource-upload-service";
 
 export type BackupMemoDetailRow = {
+  page_notebook_id?: string | null;
   id: string;
   notebook_id: string;
   title: string | null;
@@ -148,7 +150,7 @@ const sharedBackupBody = (alias: string, compact: boolean) => ["content_json", "
 const memoExportSelectSql = (compact = false) => `SELECT m.id, m.notebook_id, m.title, m.excerpt, m.tags_json, m.is_pinned,
             m.is_archived, m.is_deleted, m.created_at, m.updated_at, m.deleted_at, mc.revision,
             ${sharedBackupBody("mc", compact)}, mc.content_hash, mc.shared_table_revision,
-            m.source_memo_ids, m.merge_source_count, m.merged_into_memo_id, m.row_table_id, m.row_record_id${compact ? ", EXISTS(SELECT 1 FROM memo_revisions r WHERE r.memo_id = m.id) AS has_history" : ""}
+            m.source_memo_ids, m.merge_source_count, m.merged_into_memo_id, m.row_table_id, m.row_record_id, m.page_notebook_id${compact ? ", EXISTS(SELECT 1 FROM memo_revisions r WHERE r.memo_id = m.id) AS has_history" : ""}
      FROM memos m
      INNER JOIN memo_contents_for_read mc ON mc.memo_id = m.id`;
 const MEMO_EXPORT_SELECT_SQL = memoExportSelectSql();
@@ -308,6 +310,11 @@ export const registerBackupRoutes = (
       : null;
   };
 
+  const backupMemo = (row: BackupMemoDetailRow) => ({
+    ...dependencies.mapMemoDetail(row),
+    ...(row.page_notebook_id ? { pageNotebookId: row.page_notebook_id } : {}),
+  });
+
   app.get("/api/v1/backups/state", async (context) => {
     const denied = requireScopes(context, "read:memos", "read:resources");
     if (denied) return denied;
@@ -336,7 +343,7 @@ export const registerBackupRoutes = (
     if (restricted) return restricted;
     context.header("Cache-Control", "private, no-store");
     const kind = context.req.query("kind");
-    if (!["memos", "notebooks", "prompts", "revisions", "table", "tableChanges", "check"].includes(kind ?? "")) return badRequest(context, "Unknown backup data kind.");
+    if (!["memos", "notebooks", "prompts", "revisions", "table", "tableChanges", "tablePropertyHistory", "check"].includes(kind ?? "")) return badRequest(context, "Unknown backup data kind.");
     if (kind === "notebooks") {
       const notebookDenied = requireScopes(context, "read:notebooks");
       if (notebookDenied) return notebookDenied;
@@ -361,6 +368,18 @@ export const registerBackupRoutes = (
     const chunked = context.req.query("tableChunks") === "1";
     const limit = dependencies.clampNumber(Number(context.req.query("limit") ?? 25) || 25, 1, chunked || kind === "revisions" ? 10 : 50);
     const memoId = context.req.query("memoId");
+    if (kind === "tablePropertyHistory") {
+      if (!memoId) return badRequest(context, "A backup memo ID is required.");
+      const since = Number(context.req.query("since") ?? 0), through = Number(context.req.query("through"));
+      const head = await database.prepare(`SELECT h.revision FROM ee_table_heads h JOIN memos m ON m.id=h.table_id AND m.workspace_id=h.workspace_id
+        WHERE h.workspace_id=? AND h.table_id=? AND m.is_deleted=0`).bind(workspaceId, memoId).first<{ revision: number }>();
+      if (!head || through > head.revision) return notFound(context, "Backup property history not found.");
+      let cursor;
+      try { cursor = after ? JSON.parse(after) : undefined; } catch { return badRequest(context, "Invalid property history cursor."); }
+      const page = await new TablePropertyHistoryStore(database).page(workspaceId, memoId, through, since, cursor);
+      if (!await unchanged()) return changed();
+      return context.json(page);
+    }
     if (kind === "tableChanges") {
       const revisionId = context.req.query("revisionId");
       if (!memoId || !revisionId) return badRequest(context, "A memo and revision ID are required for table history.");
@@ -383,7 +402,7 @@ export const registerBackupRoutes = (
       const page = rows.results.slice(0, limit);
       const selected = chunked ? page : await hydrateSharedMemoRows(database, workspaceId, page);
       ids = rows.results.map((row) => row.id);
-      result = { memos: selected.map(dependencies.mapMemoDetail), ...await readBackupRelations(database, workspaceId, selected.map((row) => row.id), !chunked),
+      result = { memos: selected.map(backupMemo), ...await readBackupRelations(database, workspaceId, selected.map((row) => row.id), !chunked),
         ...(chunked ? { tableHistoryDeltas: true, memosWithHistory: page.filter((row) => row.has_history).map((row) => row.id) } : {}) };
     } else if (kind === "revisions") {
       if (!memoId) return badRequest(context, "A backup memo ID is required.");
@@ -480,7 +499,7 @@ export const registerBackupRoutes = (
 
     const totalCount = totalRow?.count ?? page.length;
     return context.json({
-      memos: page.map(dependencies.mapMemoDetail),
+      memos: page.map(backupMemo),
       resources,
       revisions,
       ...(includeTotal ? { totalCount } : {}),
@@ -534,6 +553,7 @@ export const registerBackupRoutes = (
     switch (input.action) {
       case "start": await restore.start(input as Omit<BackupTableRestoreStart, "restoreId">); break;
       case "snapshot": await restore.snapshot(input as BackupTableRestoreSnapshot); break;
+      case "propertyHistory": await restore.propertyHistory(input.ordinal, input.history); break;
       case "rows": await restore.rows(input.ordinal, input.rows as BackupTableRow[]); break;
       case "publish": await restore.publish(); break;
       case "cancel": await restore.cancel(); break;
